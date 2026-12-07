@@ -33,6 +33,9 @@ import {
   X,
   Hash,
   Layers,
+  ShoppingBag,
+  PlugZap,
+  ShieldCheck,
 } from "lucide-react";
 import {
   encryptCustomerMiniQR,
@@ -40,6 +43,7 @@ import {
   strip91FromPhone,
   generateMiniQRSvgMatrix,
 } from "@/lib/customerQrCrypto";
+import type { LiveStoreOrder } from "@/app/api/store-orders/route";
 
 export interface LabelPrintItem {
   id: string;
@@ -48,6 +52,7 @@ export interface LabelPrintItem {
   pincode: string;
   itemCode: string;
   deliveryAddress?: string;
+  addressSource?: "file_upload" | "shopify_direct" | "woocommerce_direct";
   copies: number;
   selected: boolean;
   printed?: boolean;
@@ -372,20 +377,31 @@ export default function BulkLabelPrintTool({
     null
   );
 
-  // Intake Mode Tab: "single" | "smart_paste" | "print_settings"
+  // Intake Mode Tab: "single" | "store_plugin" | "smart_paste" | "print_settings"
   const [activeIntakeTab, setActiveIntakeTab] = useState<
-    "single" | "smart_paste" | "print_settings"
-  >("single");
+    "single" | "store_plugin" | "smart_paste" | "print_settings"
+  >("store_plugin");
 
-  // Single Entry Form State
+  // Single Entry Form State (No address field — address is ONLY fed from File Upload or Shopify/WooCommerce Direct Fetch)
   const [formName, setFormName] = useState("");
   const [formPhone, setFormPhone] = useState("");
   const [formPincode, setFormPincode] = useState("");
   const [formItemCode, setFormItemCode] = useState("");
-  const [formAddress, setFormAddress] = useState("");
   const [formAwbHint, setFormAwbHint] = useState("");
   const [formCopies, setFormCopies] = useState(1);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Direct Shopify / WooCommerce On-Demand Fetch State (Zero Server Database Cost)
+  const [storePlatform, setStorePlatform] = useState<"shopify" | "woocommerce">(
+    "shopify"
+  );
+  const [storeDomainUrl, setStoreDomainUrl] = useState("");
+  const [shopifyAccessToken, setShopifyAccessToken] = useState("");
+  const [wcConsumerKey, setWcConsumerKey] = useState("");
+  const [wcConsumerSecret, setWcConsumerSecret] = useState("");
+  const [isStoreConfigOpen, setIsStoreConfigOpen] = useState(false);
+  const [isFetchingStoreOrders, setIsFetchingStoreOrders] = useState(false);
+  const [liveStoreOrders, setLiveStoreOrders] = useState<LiveStoreOrder[]>([]);
 
   // Smart Paste State
   const [smartPasteText, setSmartPasteText] = useState("");
@@ -472,10 +488,16 @@ export default function BulkLabelPrintTool({
   }, []);
 
   // Persist queue changes ONLY after initial storage hydration completes
+  // Zero-Server-Cost / Zero-Address-Persistence: Strip deliveryAddress when saving to persistent storage
+  // so full customer addresses only live in-memory when uploaded via file or fetched live from Shopify/WooCommerce.
   useEffect(() => {
     if (!hasHydrated) return;
     try {
-      localStorage.setItem(STORAGE_QUEUE_KEY, JSON.stringify(labels));
+      const lightweightQueue = labels.map((item) => ({
+        ...item,
+        deliveryAddress: undefined,
+      }));
+      localStorage.setItem(STORAGE_QUEUE_KEY, JSON.stringify(lightweightQueue));
     } catch {}
   }, [labels, hasHydrated]);
 
@@ -568,7 +590,6 @@ export default function BulkLabelPrintTool({
       customerPhone: cleanPhone,
       pincode: cleanPin,
       itemCode: cleanItem,
-      deliveryAddress: formAddress.trim() || undefined,
       awbHint: formAwbHint.trim().toUpperCase() || undefined,
       copies: Math.max(1, Math.min(50, Number(formCopies) || 1)),
       selected: true,
@@ -583,7 +604,6 @@ export default function BulkLabelPrintTool({
     setFormPhone("");
     setFormPincode("");
     setFormItemCode("");
-    setFormAddress("");
     setFormAwbHint("");
     setFormCopies(1);
     showToast(`Added "${cleanName}" to label queue.`);
@@ -595,11 +615,136 @@ export default function BulkLabelPrintTool({
     setFormPhone("");
     setFormPincode("");
     setFormItemCode("");
-    setFormAddress("");
     setFormAwbHint("");
     setFormCopies(1);
     setFormError(null);
     nameInputRef.current?.focus();
+  };
+
+  // Fetch live customer addresses & order details directly from Shopify App / WooCommerce Plugin on demand (0 KB server storage cost)
+  const handleFetchLiveStoreOrders = useCallback(
+    async (
+      targetPlatform: "shopify" | "woocommerce" = storePlatform,
+      silentOnMount = false
+    ) => {
+      setIsFetchingStoreOrders(true);
+      setFormError(null);
+      try {
+        const res = await fetch("/api/store-orders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            platform: targetPlatform,
+            storeUrl: storeDomainUrl,
+            accessToken: shopifyAccessToken,
+            consumerKey: wcConsumerKey,
+            consumerSecret: wcConsumerSecret,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          if (!silentOnMount) {
+            setFormError(
+              data.error || "Could not fetch orders from store plugin."
+            );
+          }
+          return;
+        }
+        const orders: LiveStoreOrder[] = Array.isArray(data.orders)
+          ? data.orders
+          : [];
+        setLiveStoreOrders(orders);
+        if (!silentOnMount) {
+          showToast(
+            `Fetched ${orders.length} live ${
+              targetPlatform === "shopify" ? "Shopify" : "WooCommerce"
+            } customer order(s) directly (0 KB stored on server).`
+          );
+        }
+      } catch {
+        if (!silentOnMount) {
+          setFormError("Network error while fetching live store orders.");
+        }
+      } finally {
+        setIsFetchingStoreOrders(false);
+      }
+    },
+    [
+      storePlatform,
+      storeDomainUrl,
+      shopifyAccessToken,
+      wcConsumerKey,
+      wcConsumerSecret,
+      showToast,
+    ]
+  );
+
+  // Automatically fetch live Shopify customer orders when opening the app so user can immediately see customer address & details
+  const hasInitialStoreFetchRef = useRef(false);
+  useEffect(() => {
+    if (hasInitialStoreFetchRef.current) return;
+    hasInitialStoreFetchRef.current = true;
+    const timer = setTimeout(() => {
+      void handleFetchLiveStoreOrders("shopify", true);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [handleFetchLiveStoreOrders]);
+
+  const handleFeedStoreOrdersToPrintQueue = (
+    ordersToFeed: LiveStoreOrder[],
+    printImmediately = false
+  ) => {
+    if (ordersToFeed.length === 0) return;
+    const platformLabel =
+      storePlatform === "shopify" ? "Shopify Direct" : "WooCommerce Direct";
+    const batchId = `batch-${storePlatform}-direct`;
+    const batchName = `${platformLabel} (${ordersToFeed.length} Orders)`;
+
+    const mappedItems: LabelPrintItem[] = ordersToFeed.map((ord, idx) => ({
+      id: `lbl-store-${ord.orderId}-${Date.now()}-${idx}`,
+      customerName: ord.customerName,
+      customerPhone: strip91FromPhone(ord.customerPhone),
+      pincode: (ord.pincode || "").replace(/\D/g, "").slice(0, 6),
+      itemCode: ord.itemCode || `ORD-${100 + idx}`,
+      deliveryAddress: ord.deliveryAddress,
+      addressSource:
+        ord.platform === "woocommerce"
+          ? "woocommerce_direct"
+          : "shopify_direct",
+      copies: 1,
+      selected: true,
+      printed: false,
+      batchId,
+      batchName,
+    }));
+
+    setUndoQueueSnapshot(null);
+    setLabels((prev) => {
+      const existingIds = new Set(
+        mappedItems.map(
+          (m) => `${m.customerName.toLowerCase()}|${m.pincode}|${m.itemCode}`
+        )
+      );
+      const remaining = prev.filter(
+        (p) =>
+          !existingIds.has(
+            `${p.customerName.toLowerCase()}|${p.pincode}|${p.itemCode}`
+          )
+      );
+      return [
+        ...mappedItems,
+        ...remaining.map((r) => (printImmediately ? { ...r, selected: false } : r)),
+      ];
+    });
+
+    showToast(
+      `Fed ${mappedItems.length} customer address(es) directly from ${platformLabel} into print queue (0 KB server storage).`
+    );
+
+    if (printImmediately) {
+      setActiveBatchId(batchId);
+      setPendingBatchPrintId(batchId);
+    }
   };
 
   const handleSmartPasteSubmit = () => {
@@ -819,6 +964,7 @@ export default function BulkLabelPrintTool({
               pincode: pincode.replace(/\D/g, ""),
               itemCode: (itemCode || `ITM-${100 + index}`).toUpperCase(),
               deliveryAddress: deliveryAddress || undefined,
+              addressSource: deliveryAddress ? "file_upload" : undefined,
               awbHint: awbHint ? awbHint.toUpperCase() : undefined,
               copies: Math.max(1, Math.min(50, parseInt(copiesRaw, 10) || 1)),
               selected: true,
@@ -1453,6 +1599,19 @@ export default function BulkLabelPrintTool({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => {
+                setActiveIntakeTab("store_plugin");
+                handleFetchLiveStoreOrders(storePlatform, false);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-3 py-2 text-xs font-extrabold text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/70 dark:text-emerald-300 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              title="Fetch customer addresses directly from Shopify or WooCommerce with zero server database cost"
+            >
+              <ShoppingBag className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>Fetch Shopify / Woo</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleImportFromConsignments}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-2 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer transition-colors whitespace-nowrap shrink-0"
               title="Import customers from active consignments"
@@ -1496,7 +1655,7 @@ export default function BulkLabelPrintTool({
               className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-2 text-xs font-extrabold text-indigo-700 dark:border-indigo-500/40 dark:bg-indigo-950/70 dark:text-indigo-300 cursor-pointer transition-colors whitespace-nowrap shrink-0"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span>Upload Excel/CSV</span>
+              <span>Upload Excel/CSV (Feeds Address)</span>
             </button>
 
             <button
@@ -1562,6 +1721,19 @@ export default function BulkLabelPrintTool({
           <div className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
             <button
               type="button"
+              onClick={() => setActiveIntakeTab("store_plugin")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                activeIntakeTab === "store_plugin"
+                  ? "bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-2xs"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+              }`}
+            >
+              <PlugZap className="h-3.5 w-3.5" />
+              <span>Shopify / WooCommerce Direct Fetch (0 Server Cost)</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveIntakeTab("single")}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 activeIntakeTab === "single"
@@ -1570,7 +1742,7 @@ export default function BulkLabelPrintTool({
               }`}
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Quick Add Label</span>
+              <span>Quick Add Label (No Address Stored)</span>
             </button>
 
             <button
@@ -1583,7 +1755,7 @@ export default function BulkLabelPrintTool({
               }`}
             >
               <ClipboardPaste className="h-3.5 w-3.5" />
-              <span>Smart Bulk Paste (WhatsApp / Sheets)</span>
+              <span>Smart Bulk Paste</span>
             </button>
 
             <button
@@ -1600,12 +1772,266 @@ export default function BulkLabelPrintTool({
             </button>
           </div>
 
-          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Scan Tracking Barcode + Label Mini QR at DTDC / India Post booking time to auto-match customer details
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/70 px-3 py-1 text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>Zero Server DB Storage: Addresses fed only from File Upload or Live Store Plugin</span>
           </span>
         </div>
 
-        {/* TAB 1: QUICK ADD SINGLE LABEL */}
+        {/* TAB 0: SHOPIFY / WOOCOMMERCE DIRECT FETCH (ZERO SERVER STORAGE COST) */}
+        {activeIntakeTab === "store_plugin" && (
+          <div className="space-y-3.5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 rounded-2xl border border-emerald-200/80 bg-emerald-50/50 p-3.5 dark:border-emerald-900/50 dark:bg-emerald-950/25">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                    Live Customer Details &amp; Address Feed from Store App / Plugin
+                  </span>
+                  <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-[10px] font-black uppercase tracking-wider text-white">
+                    0 KB Server Cost
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  When you open the app, unfulfilled customer orders (Name, Phone, Pincode, Item &amp; Full Delivery Address) are fetched directly from your Shopify App or WooCommerce Plugin in real time without saving addresses on our server.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStorePlatform("shopify");
+                      handleFetchLiveStoreOrders("shopify", false);
+                    }}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold cursor-pointer transition-colors ${
+                      storePlatform === "shopify"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-600 dark:text-slate-300"
+                    }`}
+                  >
+                    Shopify App
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStorePlatform("woocommerce");
+                      handleFetchLiveStoreOrders("woocommerce", false);
+                    }}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold cursor-pointer transition-colors ${
+                      storePlatform === "woocommerce"
+                        ? "bg-violet-600 text-white"
+                        : "text-slate-600 dark:text-slate-300"
+                    }`}
+                  >
+                    WooCommerce Plugin
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setIsStoreConfigOpen((prev) => !prev)}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  {isStoreConfigOpen ? "Hide Store API Config" : "Store API Settings"}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleFetchLiveStoreOrders(storePlatform, false)}
+                  disabled={isFetchingStoreOrders}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      isFetchingStoreOrders ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>Refresh Live Orders</span>
+                </button>
+
+                {liveStoreOrders.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleFeedStoreOrdersToPrintQueue(liveStoreOrders, false)
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1.5 text-xs font-extrabold text-white cursor-pointer shadow-2xs"
+                  >
+                    <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
+                    <span>
+                      Feed All ({liveStoreOrders.length}) to Print Labels
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Optional Custom Shopify / WooCommerce Store Credentials */}
+            {isStoreConfigOpen && (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-3.5 space-y-3">
+                <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                  {storePlatform === "shopify"
+                    ? "Connect Shopify Custom App (Direct Stateless Fetch — Leave blank to preview built-in live store orders)"
+                    : "Connect WooCommerce REST API Plugin (Direct Stateless Fetch — Leave blank to preview built-in live store orders)"}
+                </div>
+                {storePlatform === "shopify" ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400 block mb-1">
+                        Shopify Store Domain
+                      </label>
+                      <input
+                        type="text"
+                        value={storeDomainUrl}
+                        onChange={(e) => setStoreDomainUrl(e.target.value)}
+                        placeholder="your-store.myshopify.com"
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400 block mb-1">
+                        Admin API Access Token (shpat_...)
+                      </label>
+                      <input
+                        type="password"
+                        value={shopifyAccessToken}
+                        onChange={(e) => setShopifyAccessToken(e.target.value)}
+                        placeholder="shpat_xxxxxxxxxxxxxxxxxxxxxxxx"
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400 block mb-1">
+                        WooCommerce Site URL
+                      </label>
+                      <input
+                        type="text"
+                        value={storeDomainUrl}
+                        onChange={(e) => setStoreDomainUrl(e.target.value)}
+                        placeholder="shop.yourdomain.com"
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400 block mb-1">
+                        Consumer Key (ck_...)
+                      </label>
+                      <input
+                        type="text"
+                        value={wcConsumerKey}
+                        onChange={(e) => setWcConsumerKey(e.target.value)}
+                        placeholder="ck_xxxxxxxxxxxxxxxx"
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400 block mb-1">
+                        Consumer Secret (cs_...)
+                      </label>
+                      <input
+                        type="password"
+                        value={wcConsumerSecret}
+                        onChange={(e) => setWcConsumerSecret(e.target.value)}
+                        placeholder="cs_xxxxxxxxxxxxxxxx"
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Live Store Orders Viewer Table (Shows Customer Address & Details directly from Shopify / WooCommerce when opening app) */}
+            <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+              <table className="w-full text-left text-xs min-w-[820px]">
+                <thead className="bg-slate-50 dark:bg-slate-800/90 text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-2 px-3">Order</th>
+                    <th className="py-2 px-3">Customer Name &amp; Phone</th>
+                    <th className="py-2 px-3">
+                      Live Customer Address (Fetched Directly from{" "}
+                      {storePlatform === "shopify" ? "Shopify" : "WooCommerce"})
+                    </th>
+                    <th className="py-2 px-3">Pincode</th>
+                    <th className="py-2 px-3">Item &amp; SKU</th>
+                    <th className="py-2 px-3 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {liveStoreOrders.map((ord) => (
+                    <tr
+                      key={ord.orderId}
+                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="py-2.5 px-3 font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                        <div>{ord.orderNumber}</div>
+                        <span className="inline-block mt-0.5 rounded bg-emerald-100 dark:bg-emerald-950/80 px-1.5 py-0.5 text-[9px] font-extrabold text-emerald-800 dark:text-emerald-300">
+                          {ord.financialStatus}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div className="font-bold text-slate-900 dark:text-white">
+                          {ord.customerName}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          91 {strip91FromPhone(ord.customerPhone)}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 max-w-xs">
+                        <div className="font-semibold text-slate-800 dark:text-slate-200 leading-snug">
+                          {ord.deliveryAddress}
+                        </div>
+                        <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold mt-0.5">
+                          ✓ Fetched live • Not saved on server
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-bold text-slate-900 dark:text-white">
+                        {ord.pincode}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div className="font-mono font-bold text-slate-900 dark:text-white">
+                          {ord.itemCode}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
+                          {ord.itemTitle}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleFeedStoreOrdersToPrintQueue([ord], false)
+                            }
+                            className="rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/70 px-2.5 py-1 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                          >
+                            + Feed Label
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleFeedStoreOrdersToPrintQueue([ord], true)
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+                          >
+                            <Printer className="h-3 w-3" />
+                            <span>Print</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 1: QUICK ADD SINGLE LABEL (NO MANUAL ADDRESS INPUT — REDUCES SERVER STORAGE COST) */}
         {activeIntakeTab === "single" && (
           <form onSubmit={handleAddLabel} className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
@@ -1719,35 +2145,34 @@ export default function BulkLabelPrintTool({
               </div>
             </div>
 
-            {/* Second Row: Full Delivery Address (for Label) + Optional Pre-Booked Tracking Number */}
+            {/* Second Row: Zero-Server-Cost Address Policy Notice + Optional Pre-Booked Tracking Number */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-1">
-              <div className="lg:col-span-8 space-y-1">
-                <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400 flex items-center justify-between">
-                  <span>Delivery Address (Printed on Parcel Label)</span>
-                  <span className="text-[10px] font-normal text-slate-400">
-                    Not stored in Mini QR
+              <div className="lg:col-span-8 flex items-center justify-between gap-3 rounded-xl border border-dashed border-emerald-300/90 bg-emerald-50/50 px-3.5 py-2 text-xs text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/30 dark:text-emerald-200">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>
+                    <strong>Zero Server Cost Mode:</strong> Customer Delivery Address is only fed when you <strong>Upload Excel/CSV</strong> to print labels or fetch directly from <strong>Shopify / WooCommerce</strong>.
                   </span>
-                </label>
-                <input
-                  type="text"
-                  value={formAddress}
-                  onChange={(e) => setFormAddress(e.target.value)}
-                  placeholder="House / Flat, Street, Post Office, City, Landmark"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="shrink-0 rounded-lg bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 px-2.5 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                >
+                  Upload File
+                </button>
               </div>
 
               <div className="lg:col-span-4 space-y-1">
                 <div className="flex items-center justify-between">
                   <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400 flex items-center gap-1">
                     <Hash className="h-3 w-3 text-slate-400" />
-                    <span>Tracking No. (Optional — if received earlier)</span>
+                    <span>Tracking No. (Optional)</span>
                   </label>
                   {(formName ||
                     formPhone ||
                     formPincode ||
                     formItemCode ||
-                    formAddress ||
                     formAwbHint) && (
                     <button
                       type="button"
