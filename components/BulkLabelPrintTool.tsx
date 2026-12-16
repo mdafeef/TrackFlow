@@ -1568,65 +1568,66 @@ export default function BulkLabelPrintTool({
       {/* ================================================================= */}
       {/* 1. COMPACT TOP ACTION BAR & WORKFLOW SUMMARY                      */}
       {/* ================================================================= */}
-      <div className="rounded-3xl border border-slate-200/90 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start gap-3.5">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-indigo-600 text-white">
+      <div className="rounded-3xl border border-slate-200/90 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
+        <div className="flex flex-col gap-3.5">
+          <div className="flex items-start gap-3.5 min-w-0">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-xs">
               <QrCode className="h-5 w-5" />
             </div>
-            <div>
-              <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
-                Bulk Label Print &amp; Customer QR Studio
-              </h2>
-              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-                <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
-                  <Lock className="h-3 w-3" />
-                  Mini QR: Name, Phone, Pincode &amp; Item Code
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
+                  Bulk Label Print &amp; Customer QR Studio
+                </h2>
+                <span className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                  {enrichedLabels.length} in queue
                 </span>
-                <span aria-hidden="true">·</span>
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                  <Lock className="h-3 w-3 shrink-0" />
+                  <span>Mini QR: Name, Phone, Pincode &amp; Item Code</span>
+                </span>
+                <span aria-hidden="true" className="hidden sm:inline">·</span>
                 <span>
                   Full Delivery Address printed on label (excluded from QR for instant scan)
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
-                  {enrichedLabels.length} in queue
                 </span>
               </div>
             </div>
           </div>
 
           {/* Primary Action Toolbar */}
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800/80">
             <button
               type="button"
               onClick={() => {
                 setActiveIntakeTab("store_plugin");
                 handleFetchLiveStoreOrders(storePlatform, false);
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-3 py-2 text-xs font-extrabold text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/70 dark:text-emerald-300 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-3 py-2 text-xs font-extrabold text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/70 dark:text-emerald-300 cursor-pointer transition-colors"
               title="Fetch customer addresses directly from Shopify or WooCommerce with zero server database cost"
             >
-              <ShoppingBag className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <ShoppingBag className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
               <span>Fetch Shopify / Woo</span>
             </button>
 
             <button
               type="button"
               onClick={handleImportFromConsignments}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-2 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-2 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer transition-colors"
               title="Import customers from active consignments"
             >
-              <RefreshCw className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <RefreshCw className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
               <span>Sync Consignments</span>
             </button>
 
             <button
               type="button"
               onClick={handleDownloadTemplate}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer transition-colors"
               title="Download sample Excel template"
             >
-              <Download className="h-3.5 w-3.5 text-slate-500" />
+              <Download className="h-3.5 w-3.5 shrink-0 text-slate-500" />
               <span>Template</span>
             </button>
 
@@ -1634,10 +1635,10 @@ export default function BulkLabelPrintTool({
               <button
                 type="button"
                 onClick={handleExportQueueExcel}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer transition-colors"
                 title="Export queue + TFQR1 cipher strings to Excel"
               >
-                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 <span>Export Queue</span>
               </button>
             )}
@@ -1652,9 +1653,9 @@ export default function BulkLabelPrintTool({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-2 text-xs font-extrabold text-indigo-700 dark:border-indigo-500/40 dark:bg-indigo-950/70 dark:text-indigo-300 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-2 text-xs font-extrabold text-indigo-700 dark:border-indigo-500/40 dark:bg-indigo-950/70 dark:text-indigo-300 cursor-pointer transition-colors"
             >
-              <Upload className="h-3.5 w-3.5" />
+              <Upload className="h-3.5 w-3.5 shrink-0" />
               <span>Upload Excel/CSV (Feeds Address)</span>
             </button>
 
@@ -1662,9 +1663,9 @@ export default function BulkLabelPrintTool({
               type="button"
               onClick={handlePrintLabels}
               disabled={printableExpandedLabels.length === 0}
-              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 px-4 py-2 text-xs font-extrabold text-white cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 px-4 py-2 text-xs font-extrabold text-white cursor-pointer transition-colors sm:ml-auto"
             >
-              <Printer className="h-4 w-4" />
+              <Printer className="h-4 w-4 shrink-0" />
               <span className="tabular-nums">
                 Print Selected ({printableExpandedLabels.length})
               </span>

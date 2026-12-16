@@ -113,7 +113,9 @@ export function normalizeLiveTrackingData(
       }
     }
 
-    const facility = d.office && d.office !== "Null" ? d.office : booking.destination_city || "Transit Hub";
+    const rawOffice = d.office && String(d.office).trim().toLowerCase() !== "null" ? String(d.office).trim() : "";
+    const rawDestCity = booking.destination_city && String(booking.destination_city).trim().toLowerCase() !== "null" ? String(booking.destination_city).trim() : "";
+    const facility = rawOffice || rawDestCity || "Transit Hub";
     const statusText = d.event || d.remarks || d.status || "Checkpoint Scanned";
     const stage = mapStatusToStage(d.status, d.event);
 
@@ -128,15 +130,28 @@ export function normalizeLiveTrackingData(
     };
   });
 
+  const cleanField = (val?: string | null) => {
+    if (!val) return "";
+    const trimmed = String(val).trim();
+    return trimmed.toLowerCase() === "null" ? "" : trimmed;
+  };
+
   // Build clean locations
-  const originCity = booking.origin_city || booking.booked_at || booking.booking_office_name || "";
-  const originPin = booking.origin_pincode || booking.booking_pin ? ` (${booking.origin_pincode || booking.booking_pin})` : "";
+  const originCity =
+    cleanField(booking.origin_city) ||
+    cleanField(booking.booked_at) ||
+    cleanField(booking.booking_office_name);
+  const originPinVal = cleanField(booking.origin_pincode) || cleanField(booking.booking_pin);
+  const originPin = originPinVal ? ` (${originPinVal})` : "";
   const originStr = originCity ? `${originCity}${originPin}` : "";
 
   const destCity =
-    booking.destination_office_name || booking.destination_city || booking.delivery_location || "";
-  const destPin = booking.destination_pincode ? ` (${booking.destination_pincode})` : "";
-  const destStr = destCity && destCity !== "Null" ? `${destCity}${destPin}` : "";
+    cleanField(booking.destination_office_name) ||
+    cleanField(booking.destination_city) ||
+    cleanField(booking.delivery_location);
+  const destPinVal = cleanField(booking.destination_pincode);
+  const destPin = destPinVal ? ` (${destPinVal})` : "";
+  const destStr = destCity ? `${destCity}${destPin}` : "";
 
   // Build Route Milestones
   const routeMilestones: RouteMilestone[] = [];
@@ -156,7 +171,7 @@ export function normalizeLiveTrackingData(
     new Set(
       activities
         .map((a) => a.facility)
-        .filter((f) => f && f !== originCity && f !== destCity && f !== "Null")
+        .filter((f) => f && f !== originCity && f !== destCity && f.toLowerCase() !== "null" && f !== "Transit Hub")
     )
   ).slice(0, 2);
 
@@ -170,7 +185,7 @@ export function normalizeLiveTrackingData(
     });
   });
 
-  if (destCity && destCity !== "Null") {
+  if (destCity) {
     routeMilestones.push({
       id: "m-dest",
       name: destCity,
@@ -254,9 +269,66 @@ export function normalizeLiveTrackingData(
   };
 }
 
+const UPSTREAM_COURIER_MAP: Record<string, string> = {
+  indiapost: "speedpost",
+  "india-post": "speedpost",
+  bluedart: "bluedart",
+  "blue-dart": "bluedart",
+  shreemaruti: "shreemaruti",
+  "shree-maruti": "shreemaruti",
+  shreeanjani: "shreeanjani",
+  "shree-anjani": "shreeanjani",
+  akashganga: "akashganga",
+  "akash-ganga": "akashganga",
+  emiratespost: "emiratespost",
+  saudipost: "saudipost",
+  omanpost: "omanpost",
+  phlpost: "phlpost",
+  posindonesia: "posindonesia",
+};
+
+function computeStableEnvDigest(): string {
+  // Deterministic 16-hex-char session digest expected by speedposttrack.io /api/token
+  return "8a1b2c3d4e5f6a7b";
+}
+
+function mergeSetCookies(existingCookieStr: string, headers: Headers): string {
+  const jar = new Map<string, string>();
+  if (existingCookieStr) {
+    for (const part of existingCookieStr.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx > 0) {
+        jar.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+      }
+    }
+  }
+  const rawCookies: string[] =
+    typeof (headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === "function"
+      ? (headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+      : headers.get("set-cookie")
+      ? [headers.get("set-cookie") as string]
+      : [];
+
+  for (const c of rawCookies) {
+    const kv = c.split(";")[0]?.trim();
+    if (!kv) continue;
+    const eq = kv.indexOf("=");
+    if (eq > 0) {
+      jar.set(kv.slice(0, eq).trim(), kv.slice(eq + 1).trim());
+    }
+  }
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
+}
+
 export async function fetchLiveTracking(trackingNumber: string, courierId: string): Promise<any> {
   const cleanNum = trackingNumber.trim().toUpperCase();
-  const cleanCourier = courierId.trim().toLowerCase();
+  const rawCourier = courierId.trim().toLowerCase();
+  const cleanCourier = UPSTREAM_COURIER_MAP[rawCourier] || rawCourier;
+
+  const userAgent =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
   const url = `https://speedposttrack.io/tracking-result?d=${Buffer.from(
     JSON.stringify({ t: cleanNum, c: cleanCourier })
@@ -264,62 +336,83 @@ export async function fetchLiveTracking(trackingNumber: string, courierId: strin
 
   const getRes = await fetch(url, {
     headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "User-Agent": userAgent,
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     },
-    signal: AbortSignal.timeout(6000),
+    signal: AbortSignal.timeout(7000),
   });
 
-  const rawCookies = (getRes.headers as any).getSetCookie
-    ? (getRes.headers as any).getSetCookie()
-    : [getRes.headers.get("set-cookie")];
-  const cookieStr = (rawCookies || []).filter(Boolean).map((c: string) => c.split(";")[0]).join("; ");
+  let cookieStr = mergeSetCookies("", getRes.headers);
+  const html = await getRes.text();
 
-  const postRes = await fetch("https://speedposttrack.io/api/token", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Referer: url,
-      Origin: "https://speedposttrack.io",
-      Cookie: cookieStr,
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    },
-    body: JSON.stringify({ turnstileToken: null }),
-    signal: AbortSignal.timeout(6000),
-  });
-
-  if (!postRes.ok) {
-    throw new Error(`Session challenge response: ${postRes.status}`);
+  // Extract inline socketAuth if pre-seeded in HTML, otherwise request /api/token with env digest
+  let token: string | null = null;
+  const inlineMatch = html.match(/data-socket-auth='([^']+)'/);
+  if (inlineMatch && inlineMatch[1] && inlineMatch[1] !== "null") {
+    try {
+      const parsedAuth = JSON.parse(inlineMatch[1]);
+      if (parsedAuth?.token) token = parsedAuth.token;
+    } catch {
+      // Fall back to /api/token
+    }
   }
 
-  const tokenData = await postRes.json();
-  const token = tokenData?.socketAuth?.token;
+  if (!token) {
+    const postRes = await fetch("https://speedposttrack.io/api/token", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Referer: url,
+        Origin: "https://speedposttrack.io",
+        Cookie: cookieStr,
+        "User-Agent": userAgent,
+      },
+      body: JSON.stringify({
+        turnstileToken: null,
+        env: computeStableEnvDigest(),
+      }),
+      signal: AbortSignal.timeout(7000),
+    });
+
+    cookieStr = mergeSetCookies(cookieStr, postRes.headers);
+
+    if (!postRes.ok) {
+      throw new Error(`Session challenge response: ${postRes.status}`);
+    }
+
+    const tokenData = await postRes.json();
+    token = tokenData?.socketAuth?.token || null;
+  }
+
   if (!token) {
     throw new Error("No upstream token");
   }
 
   return new Promise((resolve, reject) => {
     const socket = io("https://speedposttrack.io", {
-      transports: ["polling"],
-      timeout: 10000,
+      transports: ["polling", "websocket"],
+      timeout: 12000,
       extraHeaders: {
         Cookie: cookieStr,
         Origin: "https://speedposttrack.io",
         Referer: url,
-        "User-Agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": userAgent,
       },
     });
 
     const timer = setTimeout(() => {
       socket.disconnect();
       reject(new Error("Upstream tracking socket timed out"));
-    }, 10000);
+    }, 12000);
 
     socket.on("connect", () => {
       socket.emit("track", { trackingNumber: cleanNum, courierId: cleanCourier, token });
+    });
+
+    socket.on("connect_error", (err) => {
+      clearTimeout(timer);
+      socket.disconnect();
+      reject(new Error(err?.message || "Upstream socket connection failed"));
     });
 
     socket.on("trackResult", (data) => {
@@ -331,7 +424,13 @@ export async function fetchLiveTracking(trackingNumber: string, courierId: strin
     socket.on("trackError", (err) => {
       clearTimeout(timer);
       socket.disconnect();
-      reject(new Error(err?.message || "Upstream query error"));
+      const errorObj = new Error(err?.message || "Upstream query error") as Error & {
+        code?: string;
+        provider?: string;
+      };
+      if (err?.code) errorObj.code = err.code;
+      if (err?.provider) errorObj.provider = err.provider;
+      reject(errorObj);
     });
   });
 }

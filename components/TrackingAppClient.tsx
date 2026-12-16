@@ -362,7 +362,7 @@ export function TrackingAppClient({
           setNotTrackableInfo({
             trackingNumber: json.trackingNumber || cleanNum,
             courierName: json.courierName || detected,
-            courierId: json.courierId || courierId,
+            courierId: json.courierId || resolvedCourierId || courierId,
             message: json.message,
             supportPhone: json.supportPhone,
             supportEmail: json.supportEmail,

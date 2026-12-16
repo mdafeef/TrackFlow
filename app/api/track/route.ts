@@ -913,6 +913,8 @@ async function processTrackingQuery(
   }
 
   // 2. Attempt live real-time carrier query
+  let upstreamErrorCode: string | undefined;
+  let upstreamErrorMessage: string | undefined;
   try {
     const liveRaw = await fetchLiveTracking(trackingNumber, courierId);
     if (liveRaw && (liveRaw.status === "OK" || liveRaw.data)) {
@@ -941,18 +943,23 @@ async function processTrackingQuery(
         );
       }
     }
-  } catch (liveErr) {
-    console.warn("Live socket fetch attempt notice:", (liveErr as any)?.message || liveErr);
+  } catch (liveErr: any) {
+    upstreamErrorCode = liveErr?.code;
+    upstreamErrorMessage = liveErr?.message;
+    console.warn("Live socket fetch attempt notice:", upstreamErrorMessage || liveErr);
   }
 
   // 3. If live carrier network has no record and no verified manifest exists:
   // Do NOT generate fake checkpoints, fake routes, or assumed details.
+  const isCarrierUnavailable = upstreamErrorCode === "SERVICE_UNAVAILABLE";
   return NextResponse.json(
     {
       success: false,
       notTrackable: true,
-      code: "NO_DATA_AVAILABLE",
-      error: "No tracking details available for this consignment number.",
+      code: isCarrierUnavailable ? "CARRIER_UNAVAILABLE" : "NO_DATA_AVAILABLE",
+      error: isCarrierUnavailable
+        ? upstreamErrorMessage || `${courier.name} live tracking is temporarily unavailable.`
+        : "No tracking details available for this consignment number.",
       trackingNumber,
       courierName: courier.name,
       courierId: courier.id,
@@ -963,17 +970,45 @@ async function processTrackingQuery(
         supportPhone: courier.supportPhone,
         supportEmail: courier.supportEmail,
       },
-      message: `No tracking records or manifest data found for consignment #${trackingNumber} with ${courier.name}. If this package was dispatched recently, please allow 12–24 hours for initial scan logs to be uploaded by the carrier, or verify the consignment number.`,
+      message: isCarrierUnavailable
+        ? `${upstreamErrorMessage || `${courier.name} tracking gateway is temporarily unavailable.`} Please try again in a little while or verify directly with ${courier.name}.`
+        : `No tracking records or manifest data found for consignment #${trackingNumber} with ${courier.name}. If this package was dispatched recently, please allow 12–24 hours for initial scan logs to be uploaded by the carrier, or verify the consignment number.`,
     },
     { headers: responseHeaders }
   );
 }
 
+function isExternalCrossSiteRequest(req: NextRequest): boolean {
+  const secFetchSite = req.headers.get("sec-fetch-site");
+  if (secFetchSite !== "cross-site") return false;
+
+  // Inside embedded iframes (such as preview/storefront frames), same-origin fetch()
+  // can still carry Sec-Fetch-Site: cross-site. Verify Origin vs Host/Forwarded-Host.
+  const origin = req.headers.get("origin");
+  if (!origin) return false;
+
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const requestHosts = [
+      req.headers.get("x-forwarded-host"),
+      req.headers.get("host"),
+    ]
+      .filter(Boolean)
+      .map((h) => String(h).split(",")[0].trim().toLowerCase());
+
+    if (requestHosts.some((h) => h === originHost)) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+
+  return true;
+}
+
 export async function POST(req: NextRequest) {
   try {
-    // Reject cross-site third-party requests
-    const secFetchSite = req.headers.get("sec-fetch-site");
-    if (secFetchSite === "cross-site") {
+    if (isExternalCrossSiteRequest(req)) {
       return NextResponse.json(
         { error: "Unauthorized third-party request blocked.", code: "FORBIDDEN_ORIGIN" },
         { status: 403 }
@@ -998,10 +1033,9 @@ export async function POST(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   try {
-    // Block direct browser navigation or cross-site third-party scraping
-    const secFetchSite = req.headers.get("sec-fetch-site");
+    // Block direct browser navigation or external third-party scraping
     const secFetchMode = req.headers.get("sec-fetch-mode");
-    if (secFetchSite === "cross-site" || secFetchMode === "navigate") {
+    if (isExternalCrossSiteRequest(req) || secFetchMode === "navigate") {
       return NextResponse.json(
         { error: "Direct URL query access is disabled to prevent unauthorized third-party usage.", code: "DIRECT_URL_DISABLED" },
         { status: 403 }
