@@ -978,43 +978,8 @@ async function processTrackingQuery(
   );
 }
 
-function isExternalCrossSiteRequest(req: NextRequest): boolean {
-  const secFetchSite = req.headers.get("sec-fetch-site");
-  if (secFetchSite !== "cross-site") return false;
-
-  // Inside embedded iframes (such as preview/storefront frames), same-origin fetch()
-  // can still carry Sec-Fetch-Site: cross-site. Verify Origin vs Host/Forwarded-Host.
-  const origin = req.headers.get("origin");
-  if (!origin) return false;
-
-  try {
-    const originHost = new URL(origin).host.toLowerCase();
-    const requestHosts = [
-      req.headers.get("x-forwarded-host"),
-      req.headers.get("host"),
-    ]
-      .filter(Boolean)
-      .map((h) => String(h).split(",")[0].trim().toLowerCase());
-
-    if (requestHosts.some((h) => h === originHost)) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-
-  return true;
-}
-
 export async function POST(req: NextRequest) {
   try {
-    if (isExternalCrossSiteRequest(req)) {
-      return NextResponse.json(
-        { error: "Unauthorized third-party request blocked.", code: "FORBIDDEN_ORIGIN" },
-        { status: 403 }
-      );
-    }
-
     const body = await req.json();
     return await processTrackingQuery(
       body.trackingNumber || body.t || "",
@@ -1033,9 +998,9 @@ export async function POST(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   try {
-    // Block direct browser navigation or external third-party scraping
+    // Block direct browser address-bar navigation
     const secFetchMode = req.headers.get("sec-fetch-mode");
-    if (isExternalCrossSiteRequest(req) || secFetchMode === "navigate") {
+    if (secFetchMode === "navigate") {
       return NextResponse.json(
         { error: "Direct URL query access is disabled to prevent unauthorized third-party usage.", code: "DIRECT_URL_DISABLED" },
         { status: 403 }

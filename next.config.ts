@@ -20,6 +20,7 @@ const nextConfig: NextConfig = {
     ],
   },
   output: 'standalone',
+  serverExternalPackages: ['socket.io-client'],
   transpilePackages: ['motion'],
   async rewrites() {
     const tabPaths = [

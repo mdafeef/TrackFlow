@@ -1,3 +1,4 @@
+import { randomBytes } from "crypto";
 import { io } from "socket.io-client";
 import { CourierConfig } from "./couriers";
 import { TrackingResult, TrackingActivity, RouteMilestone } from "@/app/api/track/route";
@@ -287,9 +288,15 @@ const UPSTREAM_COURIER_MAP: Record<string, string> = {
   posindonesia: "posindonesia",
 };
 
-function computeStableEnvDigest(): string {
-  // Deterministic 16-hex-char session digest expected by speedposttrack.io /api/token
-  return "8a1b2c3d4e5f6a7b";
+const USER_AGENTS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+];
+
+function computeFreshEnvDigest(): string {
+  // Fresh 16-hex-char session digest per lookup avoids per-fingerprint challenge throttling
+  return randomBytes(8).toString("hex");
 }
 
 function mergeSetCookies(existingCookieStr: string, headers: Headers): string {
@@ -322,80 +329,146 @@ function mergeSetCookies(existingCookieStr: string, headers: Headers): string {
     .join("; ");
 }
 
-export async function fetchLiveTracking(trackingNumber: string, courierId: string): Promise<any> {
-  const cleanNum = trackingNumber.trim().toUpperCase();
-  const rawCourier = courierId.trim().toLowerCase();
-  const cleanCourier = UPSTREAM_COURIER_MAP[rawCourier] || rawCourier;
+async function queryViaNativeEngineIOPolling(
+  trackingNumber: string,
+  courierId: string,
+  token: string,
+  cookieStr: string,
+  refererUrl: string,
+  userAgent: string
+): Promise<any> {
+  const baseHeaders: Record<string, string> = {
+    Cookie: cookieStr,
+    Origin: "https://speedposttrack.io",
+    Referer: refererUrl,
+    "User-Agent": userAgent,
+  };
 
-  const userAgent =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-
-  const url = `https://speedposttrack.io/tracking-result?d=${Buffer.from(
-    JSON.stringify({ t: cleanNum, c: cleanCourier })
-  ).toString("base64")}`;
-
-  const getRes = await fetch(url, {
-    headers: {
-      "User-Agent": userAgent,
-      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    },
-    signal: AbortSignal.timeout(7000),
-  });
-
-  let cookieStr = mergeSetCookies("", getRes.headers);
-  const html = await getRes.text();
-
-  // Extract inline socketAuth if pre-seeded in HTML, otherwise request /api/token with env digest
-  let token: string | null = null;
-  const inlineMatch = html.match(/data-socket-auth='([^']+)'/);
-  if (inlineMatch && inlineMatch[1] && inlineMatch[1] !== "null") {
-    try {
-      const parsedAuth = JSON.parse(inlineMatch[1]);
-      if (parsedAuth?.token) token = parsedAuth.token;
-    } catch {
-      // Fall back to /api/token
-    }
+  // Step 1: Engine.IO v4 handshake
+  const openRes = await fetch(
+    `https://speedposttrack.io/socket.io/?EIO=4&transport=polling&t=${Date.now()}`,
+    { headers: baseHeaders, signal: AbortSignal.timeout(7000) }
+  );
+  if (!openRes.ok) {
+    throw new Error(`Socket handshake failed: ${openRes.status}`);
   }
+  cookieStr = mergeSetCookies(cookieStr, openRes.headers);
+  baseHeaders.Cookie = cookieStr;
 
-  if (!token) {
-    const postRes = await fetch("https://speedposttrack.io/api/token", {
+  const openPayload = await openRes.text();
+  const openJsonMatch = openPayload.match(/0(\{.*\})/);
+  if (!openJsonMatch) {
+    throw new Error("Invalid Engine.IO handshake payload");
+  }
+  const { sid } = JSON.parse(openJsonMatch[1]);
+  if (!sid) throw new Error("Missing Engine.IO session id");
+
+  // Step 2: Connect Socket.IO default namespace ("40")
+  const connRes = await fetch(
+    `https://speedposttrack.io/socket.io/?EIO=4&transport=polling&sid=${encodeURIComponent(sid)}`,
+    {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Referer: url,
-        Origin: "https://speedposttrack.io",
-        Cookie: cookieStr,
-        "User-Agent": userAgent,
-      },
-      body: JSON.stringify({
-        turnstileToken: null,
-        env: computeStableEnvDigest(),
-      }),
+      headers: { ...baseHeaders, "Content-Type": "text/plain;charset=UTF-8" },
+      body: "40",
       signal: AbortSignal.timeout(7000),
-    });
+    }
+  );
+  if (!connRes.ok) throw new Error(`Socket connect packet failed: ${connRes.status}`);
 
-    cookieStr = mergeSetCookies(cookieStr, postRes.headers);
+  // Step 3: Drain namespace connect confirmation ("40{...}")
+  await fetch(
+    `https://speedposttrack.io/socket.io/?EIO=4&transport=polling&sid=${encodeURIComponent(sid)}&t=${Date.now()}`,
+    { headers: baseHeaders, signal: AbortSignal.timeout(7000) }
+  );
 
-    if (!postRes.ok) {
-      throw new Error(`Session challenge response: ${postRes.status}`);
+  // Step 4: Emit ["track", { trackingNumber, courierId, token }]
+  const eventPacket = `42${JSON.stringify([
+    "track",
+    { trackingNumber, courierId, token },
+  ])}`;
+  const emitRes = await fetch(
+    `https://speedposttrack.io/socket.io/?EIO=4&transport=polling&sid=${encodeURIComponent(sid)}`,
+    {
+      method: "POST",
+      headers: { ...baseHeaders, "Content-Type": "text/plain;charset=UTF-8" },
+      body: eventPacket,
+      signal: AbortSignal.timeout(7000),
+    }
+  );
+  if (!emitRes.ok) throw new Error(`Socket track emit failed: ${emitRes.status}`);
+
+  // Step 5: Poll until trackResult or trackError arrives
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline) {
+    const pollRes = await fetch(
+      `https://speedposttrack.io/socket.io/?EIO=4&transport=polling&sid=${encodeURIComponent(sid)}&t=${Date.now()}`,
+      { headers: baseHeaders, signal: AbortSignal.timeout(10000) }
+    );
+    if (!pollRes.ok) throw new Error(`Socket poll failed: ${pollRes.status}`);
+    const body = await pollRes.text();
+    const packets = body.split("\x1e");
+    let sawPing = false;
+
+    for (const pkt of packets) {
+      if (pkt === "2") {
+        sawPing = true;
+      } else if (pkt.startsWith("42")) {
+        try {
+          const [eventName, payload] = JSON.parse(pkt.slice(2));
+          if (eventName === "trackResult") {
+            return payload;
+          }
+          if (eventName === "trackError") {
+            const errorObj = new Error(payload?.message || "Upstream query error") as Error & {
+              code?: string;
+              provider?: string;
+            };
+            if (payload?.code) errorObj.code = payload.code;
+            if (payload?.provider) errorObj.provider = payload.provider;
+            throw errorObj;
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof Error && "code" in parseErr) throw parseErr;
+          if (parseErr instanceof Error && parseErr.message !== "Unexpected end of JSON input") {
+            // Re-throw genuine trackError messages
+            if (!parseErr.message.includes("JSON")) throw parseErr;
+          }
+        }
+      }
     }
 
-    const tokenData = await postRes.json();
-    token = tokenData?.socketAuth?.token || null;
+    if (sawPing) {
+      await fetch(
+        `https://speedposttrack.io/socket.io/?EIO=4&transport=polling&sid=${encodeURIComponent(sid)}`,
+        {
+          method: "POST",
+          headers: { ...baseHeaders, "Content-Type": "text/plain;charset=UTF-8" },
+          body: "3",
+          signal: AbortSignal.timeout(5000),
+        }
+      ).catch(() => {});
+    }
   }
 
-  if (!token) {
-    throw new Error("No upstream token");
-  }
+  throw new Error("Upstream tracking socket timed out");
+}
 
+function queryViaSocketIoClient(
+  trackingNumber: string,
+  courierId: string,
+  token: string,
+  cookieStr: string,
+  refererUrl: string,
+  userAgent: string
+): Promise<any> {
   return new Promise((resolve, reject) => {
     const socket = io("https://speedposttrack.io", {
-      transports: ["polling", "websocket"],
+      transports: ["polling"],
       timeout: 12000,
       extraHeaders: {
         Cookie: cookieStr,
         Origin: "https://speedposttrack.io",
-        Referer: url,
+        Referer: refererUrl,
         "User-Agent": userAgent,
       },
     });
@@ -406,7 +479,7 @@ export async function fetchLiveTracking(trackingNumber: string, courierId: strin
     }, 12000);
 
     socket.on("connect", () => {
-      socket.emit("track", { trackingNumber: cleanNum, courierId: cleanCourier, token });
+      socket.emit("track", { trackingNumber, courierId, token });
     });
 
     socket.on("connect_error", (err) => {
@@ -433,4 +506,110 @@ export async function fetchLiveTracking(trackingNumber: string, courierId: strin
       reject(errorObj);
     });
   });
+}
+
+async function attemptLiveLookup(cleanNum: string, cleanCourier: string, attempt: number): Promise<any> {
+  const userAgent = USER_AGENTS[attempt % USER_AGENTS.length];
+
+  const url = `https://speedposttrack.io/tracking-result?d=${Buffer.from(
+    JSON.stringify({ t: cleanNum, c: cleanCourier })
+  ).toString("base64")}`;
+
+  const getRes = await fetch(url, {
+    headers: {
+      "User-Agent": userAgent,
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    },
+    signal: AbortSignal.timeout(7000),
+  });
+
+  let cookieStr = mergeSetCookies("", getRes.headers);
+  const html = await getRes.text();
+
+  // Extract inline socketAuth if pre-seeded in HTML, otherwise request /api/token with fresh env digest
+  let token: string | null = null;
+  const inlineMatch = html.match(/data-socket-auth='([^']+)'/);
+  if (inlineMatch && inlineMatch[1] && inlineMatch[1] !== "null") {
+    try {
+      const parsedAuth = JSON.parse(inlineMatch[1]);
+      if (parsedAuth?.token) token = parsedAuth.token;
+    } catch {
+      // Fall back to /api/token
+    }
+  }
+
+  if (!token) {
+    const postRes = await fetch("https://speedposttrack.io/api/token", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Referer: url,
+        Origin: "https://speedposttrack.io",
+        Cookie: cookieStr,
+        "User-Agent": userAgent,
+      },
+      body: JSON.stringify({
+        turnstileToken: null,
+        env: computeFreshEnvDigest(),
+      }),
+      signal: AbortSignal.timeout(7000),
+    });
+
+    cookieStr = mergeSetCookies(cookieStr, postRes.headers);
+
+    if (!postRes.ok) {
+      throw new Error(`Session challenge response: ${postRes.status}`);
+    }
+
+    const tokenData = await postRes.json();
+    token = tokenData?.socketAuth?.token || null;
+  }
+
+  if (!token) {
+    throw new Error("No upstream token");
+  }
+
+  // Prefer native fetch() Engine.IO polling (respects NODE_USE_ENV_PROXY & standalone builds),
+  // with socket.io-client as transport backup if handshake shape changes.
+  try {
+    return await queryViaNativeEngineIOPolling(
+      cleanNum,
+      cleanCourier,
+      token,
+      cookieStr,
+      url,
+      userAgent
+    );
+  } catch (nativeErr: any) {
+    if (nativeErr?.code === "NOT_FOUND" || nativeErr?.code === "SERVICE_UNAVAILABLE") {
+      throw nativeErr;
+    }
+    return await queryViaSocketIoClient(
+      cleanNum,
+      cleanCourier,
+      token,
+      cookieStr,
+      url,
+      userAgent
+    );
+  }
+}
+
+export async function fetchLiveTracking(trackingNumber: string, courierId: string): Promise<any> {
+  const cleanNum = trackingNumber.trim().toUpperCase();
+  const rawCourier = courierId.trim().toLowerCase();
+  const cleanCourier = UPSTREAM_COURIER_MAP[rawCourier] || rawCourier;
+
+  try {
+    return await attemptLiveLookup(cleanNum, cleanCourier, 0);
+  } catch (firstErr: any) {
+    // Retry once with fresh cookies/fingerprint on transient challenge or transport failures
+    const msg = String(firstErr?.message || "");
+    const isBusinessMiss =
+      firstErr?.code === "NOT_FOUND" || firstErr?.code === "SERVICE_UNAVAILABLE";
+    if (!isBusinessMiss && (msg.includes("403") || msg.includes("timed out") || msg.includes("connection"))) {
+      return await attemptLiveLookup(cleanNum, cleanCourier, 1);
+    }
+    throw firstErr;
+  }
 }
